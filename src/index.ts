@@ -1,119 +1,136 @@
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
+import http from "http";
+import url from "url";
 
 const app = express();
-const httpServer = app.listen(8080, () => {
+const httpServer = http.createServer(app);
+
+// Use the http server instance
+const wss = new WebSocketServer({ server: httpServer });
+/* 
+STRUCTURE: Room ID -> Array of Clients
+string (roomId) as key, array of {ws, label} as value
+{
+  "project-alpha":  [ {ws: UserA}, {ws: UserB} ], // Room 1
+  "gaming-lobby":   [ {ws: UserC}, {ws: UserD}, {ws: UserE} ], // Room 2
+  "secret-base":    [ {ws: UserF} ] // Room 3
+}
+*/
+type ClientWithLabel = { ws: WebSocket; label: string };
+const rooms: Record<string, ClientWithLabel[]> = {};
+
+httpServer.listen(8080, () => {
   console.log("Server is listening on port 8080");
 });
 
-const wss = new WebSocketServer({ server: httpServer });
+wss.on("connection", function connection(ws, req) {
+  // 1. Get Room ID from URL
+  const parameters = url.parse(req.url || "", true);
+  const roomId = (parameters.query.room as string) || "default";
 
-type ClientWithLabel = { ws: WebSocket; label: "A" | "B" };
-const activeClients: ClientWithLabel[] = [];
-
-// 👇 NEW: Helper to send the count to everyone
-function broadcastUserCount() {
-  const count = activeClients.length;
-  const message = JSON.stringify({ type: "user_count", count: count });
-
-  activeClients.forEach(({ ws }) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(message);
-    }
-  });
-}
-
-wss.on("connection", function connection(ws) {
-  // 1. Check if room is full
-  if (activeClients.length >= 2) {
-    ws.send(JSON.stringify({ type: "server", message: "Room is full." }));
-    ws.close(4000, "Room is full.");
-    return;
+  // 2. Initialize room if it doesn't exist
+  if (!rooms[roomId]) {
+    rooms[roomId] = []; // new room
   }
 
-  // 2. FIXED LABEL LOGIC
-  const takenLabels = activeClients.map((c) => c.label);
-  const label: "A" | "B" = takenLabels.includes("A") ? "B" : "A";
+  const activeRoom = rooms[roomId]; // Grab the reference to THIS specific array
 
-  activeClients.push({ ws, label });
+  // 3. Assign a Unique Label (Random 4-digit ID)
+  const label = `User-${Math.floor(1000 + Math.random() * 9000)}`;
 
-  // Inform the connecting client of their label
+  activeRoom.push({ ws, label });
+  console.log(`${label} joined Room: ${roomId}. Total: ${activeRoom.length}`);
+
+  // Send the assigned label to the user
   ws.send(JSON.stringify({ type: "assign", label }));
 
-  setTimeout(() => {
-    broadcastUserCount();
-  }, 50);
+  // Broadcast "User Count" update to everyone in the room
+  broadcastToRoom(activeRoom, { type: "user_count", count: activeRoom.length });
 
-  ws.on("message", function message(data, isBinary) {
+  // 4. Handle Messages
+  ws.on("message", function message(data) {
     let msg = null;
     try {
       msg = JSON.parse(data.toString());
     } catch {
-      // If not JSON, treat as normal chat message.
+      // If not JSON, it's likely an encrypted string
     }
 
-    // ---- HANDLERS ----
-
-    // A. Typing Indicator
-    if (msg && msg.type === "typing") {
-      const client = activeClients.find((c) => c.ws === ws);
-      if (!client) return;
-
-      activeClients.forEach(({ ws: clientWs }) => {
-        if (clientWs !== ws && clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(
-            JSON.stringify({
-              type: "typing",
-              status: msg.status,
-              label: client.label,
-            })
-          );
-        }
-      });
-      return;
-    }
-
-    // B. Disconnect All (Panic Button)
+    // Handle "Disconnect All" (Panic Button)
     if (msg && msg.type === "disconnect_all") {
-      activeClients.forEach(({ ws: clientWs }) => {
+      activeRoom.forEach(({ ws: clientWs }) => {
         if (clientWs.readyState === WebSocket.OPEN) {
           clientWs.send(
             JSON.stringify({
               type: "server",
               message: "Session ended by user.",
-            })
+            }),
           );
-          clientWs.close(4001, "Session ended by user.");
+          clientWs.close();
         }
       });
-      activeClients.length = 0;
-      // 👇 NEW: Update count to 0 (though sockets are closed, it's good practice)
-      broadcastUserCount();
+      rooms[roomId] = []; // Clear room
       return;
     }
 
-    // C. Chat Message Relay
-    activeClients.forEach(({ ws: clientWs }) => {
+    // Handle Typing Status
+    if (msg && msg.type === "typing") {
+      activeRoom.forEach(({ ws: clientWs }) => {
+        // Send typing status ONLY to others (not self)
+        if (clientWs !== ws && clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(
+            JSON.stringify({ type: "typing", status: msg.status, label }),
+          );
+        }
+      });
+      return;
+    }
+
+    // Handle Chat Relay (Broadcast to everyone including sender)
+    activeRoom.forEach(({ ws: clientWs }) => {
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(
           JSON.stringify({
             type: "chat",
             label,
-            message: data.toString(),
-          })
+            message: data.toString(), // Relays the Encrypted String
+          }),
         );
       }
     });
   });
 
+  // 5. Cleanup on Close
   ws.on("close", () => {
-    const idx = activeClients.findIndex((client) => client.ws === ws);
-    if (idx !== -1) {
-      console.log(`User ${activeClients[idx].label} disconnected.`);
-      activeClients.splice(idx, 1);
+    // Find the room array again (in case it was reset)
+    const currentRoom = rooms[roomId];
 
-      // 👇 NEW: Update count immediately after removing user
-      broadcastUserCount();
+    if (currentRoom) {
+      const idx = currentRoom.findIndex((client) => client.ws === ws);
+      if (idx !== -1) {
+        currentRoom.splice(idx, 1);
+        console.log(`${label} left Room: ${roomId}`);
+
+        // Broadcast new user count if room is not empty
+        if (currentRoom.length > 0) {
+          broadcastToRoom(currentRoom, {
+            type: "user_count",
+            count: currentRoom.length,
+          });
+        } else {
+          delete rooms[roomId]; // Delete empty room to save memory
+        }
+      }
     }
   });
 });
+
+// Helper to send a message to everyone in a specific room
+function broadcastToRoom(room: ClientWithLabel[], payload: any) {
+  room.forEach(({ ws }) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  });
+}
