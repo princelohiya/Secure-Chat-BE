@@ -1,136 +1,283 @@
 import express from "express";
-import { WebSocketServer, WebSocket } from "ws";
-import http from "http";
-import url from "url";
+import http from "node:http";
+import { WebSocketServer, type RawData } from "ws";
+import { config } from "./config";
+import { formatRoomForLog, RoomManager, sendJson, validateRoomId } from "./rooms";
+import { isPlainObject, type ManagedSocket } from "./types";
 
 const app = express();
-const httpServer = http.createServer(app);
+app.disable("x-powered-by");
 
-// Use the http server instance
-const wss = new WebSocketServer({ server: httpServer });
-/* 
-STRUCTURE: Room ID -> Array of Clients
-string (roomId) as key, array of {ws, label} as value
-{
-  "project-alpha":  [ {ws: UserA}, {ws: UserB} ], // Room 1
-  "gaming-lobby":   [ {ws: UserC}, {ws: UserD}, {ws: UserE} ], // Room 2
-  "secret-base":    [ {ws: UserF} ] // Room 3
-}
-*/
-type ClientWithLabel = { ws: WebSocket; label: string };
-const rooms: Record<string, ClientWithLabel[]> = {};
+const roomManager = new RoomManager();
+const connectionsByIp = new Map<string, number>();
 
-httpServer.listen(8080, () => {
-  console.log("Server is listening on port 8080");
+app.get("/health", (_req, res) => {
+  res.json({
+    status: "ok",
+    uptime: process.uptime(),
+    rooms: roomManager.totalRooms,
+    clients: roomManager.totalClients,
+  });
 });
 
-wss.on("connection", function connection(ws, req) {
-  // 1. Get Room ID from URL
-  const parameters = url.parse(req.url || "", true);
-  const roomId = (parameters.query.room as string) || "default";
+const httpServer = http.createServer(app);
 
-  // 2. Initialize room if it doesn't exist
-  if (!rooms[roomId]) {
-    rooms[roomId] = []; // new room
+const wss = new WebSocketServer({
+  server: httpServer,
+  maxPayload: config.maxPayloadBytes,
+  perMessageDeflate: false,
+  verifyClient: (info, callback) => {
+    if (config.allowedOrigins.length === 0) {
+      callback(true);
+      return;
+    }
+    const origin = info.origin;
+    if (origin && config.allowedOrigins.includes(origin)) {
+      callback(true);
+      return;
+    }
+    callback(false, 403, "Forbidden origin");
+  },
+});
+
+if (process.env.NODE_ENV === "production" && config.allowedOrigins.length === 0) {
+  console.warn(
+    "Warning: ALLOWED_ORIGINS is not set in production; all WebSocket origins are accepted.",
+  );
+}
+
+function getClientIp(req: http.IncomingMessage): string {
+  if (config.trustProxy) {
+    const forwarded = req.headers["x-forwarded-for"];
+    const headerValue = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    const firstIp = headerValue?.split(",")[0]?.trim();
+    if (firstIp) return firstIp;
+  }
+  return req.socket.remoteAddress || "unknown";
+}
+
+function incrementIpCount(ip: string): number {
+  const next = (connectionsByIp.get(ip) ?? 0) + 1;
+  connectionsByIp.set(ip, next);
+  return next;
+}
+
+function decrementIpCount(ip: string): void {
+  const current = connectionsByIp.get(ip);
+  if (current === undefined) return;
+  if (current <= 1) {
+    connectionsByIp.delete(ip);
+  } else {
+    connectionsByIp.set(ip, current - 1);
+  }
+}
+
+function isRateLimited(ws: ManagedSocket, now: number): boolean {
+  const cutoff = now - config.rateLimitWindowMs;
+  while (ws.rateTimestamps.length > 0 && (ws.rateTimestamps[0] ?? 0) <= cutoff) {
+    ws.rateTimestamps.shift();
+  }
+  if (ws.rateTimestamps.length >= config.rateLimitMaxMessages) {
+    return true;
+  }
+  ws.rateTimestamps.push(now);
+  return false;
+}
+
+function rawDataToString(data: RawData): string {
+  if (typeof data === "string") return data;
+  if (Buffer.isBuffer(data)) return data.toString("utf8");
+  if (Array.isArray(data)) return Buffer.concat(data).toString("utf8");
+  return Buffer.from(data).toString("utf8");
+}
+
+// Ping/pong heartbeat to evict half-open connections
+const heartbeatTimer = setInterval(() => {
+  for (const client of wss.clients) {
+    const ws = client as ManagedSocket;
+    if (!ws.isAlive) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, config.heartbeatIntervalMs);
+
+wss.on("error", (err) => {
+  console.error("WebSocketServer error:", err.message);
+});
+
+wss.on("close", () => {
+  clearInterval(heartbeatTimer);
+});
+
+wss.on("connection", (rawWs, req) => {
+  const ws = rawWs as ManagedSocket;
+  const clientIp = getClientIp(req);
+  ws.isAlive = true;
+  ws.rateTimestamps = [];
+  ws.clientIp = clientIp;
+
+  ws.on("error", (err) => {
+    console.error(`WebSocket client error (${clientIp}):`, err.message);
+  });
+
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
+
+  // 1. Enforce per-IP connection limit
+  const ipCount = incrementIpCount(clientIp);
+  let releasedIp = false;
+  const releaseIpOnce = () => {
+    if (!releasedIp) {
+      releasedIp = true;
+      decrementIpCount(clientIp);
+    }
+  };
+
+  if (ipCount > config.maxConnectionsPerIp) {
+    releaseIpOnce();
+    sendJson(ws, { type: "error", message: "Too many connections from this IP." });
+    ws.close(1013, "Too many connections");
+    return;
   }
 
-  const activeRoom = rooms[roomId]; // Grab the reference to THIS specific array
+  // 2. Parse and validate room ID using WHATWG URL API
+  let rawRoom: string | null = null;
+  try {
+    const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    rawRoom = parsedUrl.searchParams.get("room");
+  } catch {
+    releaseIpOnce();
+    sendJson(ws, { type: "error", message: "Invalid request URL." });
+    ws.close(1008, "Invalid request URL");
+    return;
+  }
 
-  // 3. Assign a Unique Label (Random 4-digit ID)
-  const label = `User-${Math.floor(1000 + Math.random() * 9000)}`;
-
-  activeRoom.push({ ws, label });
-  console.log(`${label} joined Room: ${roomId}. Total: ${activeRoom.length}`);
-
-  // Send the assigned label to the user
-  ws.send(JSON.stringify({ type: "assign", label }));
-
-  // Broadcast "User Count" update to everyone in the room
-  broadcastToRoom(activeRoom, { type: "user_count", count: activeRoom.length });
-
-  // 4. Handle Messages
-  ws.on("message", function message(data) {
-    let msg = null;
-    try {
-      msg = JSON.parse(data.toString());
-    } catch {
-      // If not JSON, it's likely an encrypted string
-    }
-
-    // Handle "Disconnect All" (Panic Button)
-    if (msg && msg.type === "disconnect_all") {
-      activeRoom.forEach(({ ws: clientWs }) => {
-        if (clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(
-            JSON.stringify({
-              type: "server",
-              message: "Session ended by user.",
-            }),
-          );
-          clientWs.close();
-        }
-      });
-      rooms[roomId] = []; // Clear room
-      return;
-    }
-
-    // Handle Typing Status
-    if (msg && msg.type === "typing") {
-      activeRoom.forEach(({ ws: clientWs }) => {
-        // Send typing status ONLY to others (not self)
-        if (clientWs !== ws && clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(
-            JSON.stringify({ type: "typing", status: msg.status, label }),
-          );
-        }
-      });
-      return;
-    }
-
-    // Handle Chat Relay (Broadcast to everyone including sender)
-    activeRoom.forEach(({ ws: clientWs }) => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(
-          JSON.stringify({
-            type: "chat",
-            label,
-            message: data.toString(), // Relays the Encrypted String
-          }),
-        );
-      }
+  const roomId = validateRoomId(rawRoom);
+  if (!roomId) {
+    releaseIpOnce();
+    sendJson(ws, {
+      type: "error",
+      message: `Invalid room ID. Use 1-${config.maxRoomIdLength} alphanumeric, '_' or '-' characters.`,
     });
+    ws.close(1008, "Invalid room ID");
+    return;
+  }
+
+  // 3. Join room (enforces maxRooms, maxClientsPerRoom, unique labels)
+  const joinResult = roomManager.join(roomId, ws);
+  if (!joinResult.ok) {
+    releaseIpOnce();
+    sendJson(ws, { type: "error", message: joinResult.reason });
+    ws.close(joinResult.code, joinResult.reason);
+    return;
+  }
+
+  const { label, count } = joinResult;
+  const logRoom = formatRoomForLog(roomId);
+  console.log(`${label} joined Room: ${logRoom}. Total: ${count}`);
+
+  // Send assigned label to this user and broadcast updated count to the room
+  sendJson(ws, { type: "assign", label });
+  roomManager.broadcast(roomId, { type: "user_count", count });
+
+  // 4. Handle incoming messages
+  ws.on("message", (data, isBinary) => {
+    if (isBinary) {
+      sendJson(ws, { type: "error", message: "Binary messages are not supported." });
+      return;
+    }
+
+    if (isRateLimited(ws, Date.now())) {
+      sendJson(ws, { type: "error", message: "Rate limit exceeded. Slow down." });
+      return;
+    }
+
+    const rawMessage = rawDataToString(data);
+    let msg: unknown = null;
+    try {
+      msg = JSON.parse(rawMessage);
+    } catch {
+      // Non-JSON payloads are expected for encrypted chat messages
+    }
+
+    if (isPlainObject(msg)) {
+      // Handle "Disconnect All" (Panic Button)
+      if (msg.type === "disconnect_all") {
+        roomManager.closeRoom(roomId, "Session ended by user.", 1000);
+        return;
+      }
+
+      // Handle Typing Status
+      if (msg.type === "typing") {
+        if (typeof msg.status !== "boolean") {
+          sendJson(ws, { type: "error", message: "Invalid typing status." });
+          return;
+        }
+        roomManager.broadcast(roomId, { type: "typing", status: msg.status, label }, ws);
+        return;
+      }
+    }
+
+    // Handle Chat Relay (broadcast to everyone in the room including sender)
+    roomManager.broadcast(roomId, { type: "chat", label, message: rawMessage });
   });
 
   // 5. Cleanup on Close
   ws.on("close", () => {
-    // Find the room array again (in case it was reset)
-    const currentRoom = rooms[roomId];
+    releaseIpOnce();
+    const leaveResult = roomManager.leave(roomId, ws);
+    if (!leaveResult.removed) return;
 
-    if (currentRoom) {
-      const idx = currentRoom.findIndex((client) => client.ws === ws);
-      if (idx !== -1) {
-        currentRoom.splice(idx, 1);
-        console.log(`${label} left Room: ${roomId}`);
-
-        // Broadcast new user count if room is not empty
-        if (currentRoom.length > 0) {
-          broadcastToRoom(currentRoom, {
-            type: "user_count",
-            count: currentRoom.length,
-          });
-        } else {
-          delete rooms[roomId]; // Delete empty room to save memory
-        }
-      }
+    console.log(`${leaveResult.label ?? label} left Room: ${logRoom}`);
+    if (leaveResult.remainingCount > 0) {
+      roomManager.broadcast(roomId, {
+        type: "user_count",
+        count: leaveResult.remainingCount,
+      });
     }
   });
 });
 
-// Helper to send a message to everyone in a specific room
-function broadcastToRoom(room: ClientWithLabel[], payload: any) {
-  room.forEach(({ ws }) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
+httpServer.on("error", (err) => {
+  console.error("HTTP server error:", err.message);
+  process.exitCode = 1;
+});
+
+httpServer.listen(config.port, () => {
+  console.log(`Server is listening on port ${config.port}`);
+});
+
+// Graceful shutdown
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}. Shutting down gracefully...`);
+
+  clearInterval(heartbeatTimer);
+  roomManager.closeAll("Server shutting down.", 1001);
+
+  const forceExitTimer = setTimeout(() => {
+    console.error("Forced shutdown after timeout.");
+    process.exit(1);
+  }, config.shutdownTimeoutMs);
+  forceExitTimer.unref();
+
+  wss.close(() => {
+    httpServer.close((err) => {
+      clearTimeout(forceExitTimer);
+      if (err) {
+        console.error("Error closing HTTP server:", err.message);
+        process.exit(1);
+      }
+      process.exit(0);
+    });
   });
 }
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
