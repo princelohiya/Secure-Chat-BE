@@ -1,3 +1,5 @@
+import "dotenv/config";
+
 function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
